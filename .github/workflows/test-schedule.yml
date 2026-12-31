@@ -1,0 +1,53 @@
+name: test-schedule-example
+on:
+  workflow_dispatch:
+  push:
+    branches: [test-schedule-example]
+jobs:
+  linux-cron:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: System and build
+        run: |
+          uname -a
+          grep PRETTY_NAME /etc/os-release
+          echo "HOME=$HOME user=$(id -un)"
+          mkdir -p "$HOME/.local/bin"
+          go build -o "$HOME/.local/bin/agentleak" .
+          "$HOME/.local/bin/agentleak" version || true
+          command -v crontab || (sudo apt-get update && sudo apt-get install -y cron)
+          command -v crontab notify-send || true
+      - name: Seed a fake secret and run Linux example verbatim
+        run: |
+          mkdir -p "$HOME/.claude/projects"
+          printf 'fake token ghp_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZab\n' > "$HOME/.claude/projects/fake.jsonl"
+          sed -n '28,46p' docs/schedule.md > /tmp/setup.sh
+          echo '--- extracted setup (docs/schedule.md lines 28-46) ---'
+          cat /tmp/setup.sh
+          sh /tmp/setup.sh
+          echo "setup_exit=$?"
+          echo '--- crontab -l ---'
+          crontab -l; echo "crontab_list_exit=$?"
+          stat -c '%a %n' "$HOME/.local/bin/agentleak-daily"
+      - name: Run the daily script now
+        run: |
+          set +e
+          ~/.local/bin/agentleak-daily
+          echo "daily_exit=$?"
+          echo '--- report ---'
+          cat ~/.agentleak-report.txt
+          stat -c '%a %n' ~/.agentleak-report.txt
+      - name: Run removal verbatim and verify
+        run: |
+          sed -n '68,69p' docs/schedule.md > /tmp/remove.sh
+          echo '--- extracted removal (docs/schedule.md lines 68-69) ---'
+          cat /tmp/remove.sh
+          sh /tmp/remove.sh
+          echo "removal_exit=$?"
+          echo '--- crontab -l after removal ---'
+          crontab -l; echo "crontab_list_after_exit=$?"
+          if [ -e ~/.local/bin/agentleak-daily ]; then echo 'script_still_exists=yes'; else echo 'script_still_exists=no'; fi
