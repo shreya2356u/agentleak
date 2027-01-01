@@ -51,3 +51,197 @@ jobs:
           echo '--- crontab -l after removal ---'
           crontab -l; echo "crontab_list_after_exit=$?"
           if [ -e ~/.local/bin/agentleak-daily ]; then echo 'script_still_exists=yes'; else echo 'script_still_exists=no'; fi
+
+  macos-launchd:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: System, build and seed a fake secret
+        run: |
+          sw_vers
+          uname -a
+          echo "HOME=$HOME user=$(id -un) uid=$(id -u)"
+          mkdir -p "$HOME/.local/bin" "$HOME/.claude/projects"
+          go build -o "$HOME/.local/bin/agentleak" .
+          printf 'fake token ghp_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZab\n' > "$HOME/.claude/projects/fake.jsonl"
+          cat > extract.py <<'PY'
+          import sys
+          heading, lang, idx, out = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+          lines = open('docs/schedule.md').read().splitlines()
+          start = next(i for i, l in enumerate(lines) if l.startswith(heading))
+          blocks, cur = [], None
+          for l in lines[start+1:]:
+              if l.startswith('## '): break
+              if cur is None and l.strip() == '```' + lang: cur = []
+              elif cur is not None and l.strip() == '```': blocks.append(cur); cur = None
+              elif cur is not None: cur.append(l)
+          open(out, 'w').write('\n'.join(blocks[idx]) + '\n')
+          print('extracted', heading, lang, 'block', idx, '->', out, 'of', len(blocks), 'blocks')
+          PY
+      - name: Run macOS setup verbatim
+        id: setup
+        continue-on-error: true
+        run: |
+          set +e
+          python3 extract.py '## macOS' sh 0 /tmp/setup.sh
+          echo '--- extracted macOS setup ---'
+          cat /tmp/setup.sh
+          sh /tmp/setup.sh
+          setup_exit=$?
+          echo "setup_exit=$setup_exit"
+          echo '--- launchctl print ---'
+          launchctl print "gui/$(id -u)/com.agentleak.daily"
+          print_exit=$?
+          echo "launchctl_print_exit=$print_exit"
+          echo '--- plist ---'
+          plutil -p "$HOME/Library/LaunchAgents/com.agentleak.daily.plist"
+          stat -f '%Lp %N' "$HOME/.local/bin/agentleak-daily" "$HOME/Library/LaunchAgents/com.agentleak.daily.plist"
+          test "$setup_exit" -eq 0 && test "$print_exit" -eq 0
+      - name: Start the launchd job by hand
+        id: kickstart
+        continue-on-error: true
+        run: |
+          set +e
+          rm -f "$HOME/.agentleak-report.txt"
+          launchctl kickstart "gui/$(id -u)/com.agentleak.daily"
+          echo "kickstart_exit=$?"
+          for i in $(seq 1 30); do [ -f "$HOME/.agentleak-report.txt" ] && break; sleep 1; done
+          sleep 3
+          echo '--- report after kickstart ---'
+          cat "$HOME/.agentleak-report.txt"
+          echo "report_cat_exit=$?"
+          stat -f '%Lp %N' "$HOME/.agentleak-report.txt"
+          launchctl print "gui/$(id -u)/com.agentleak.daily" | grep -i -E 'state|pid|last exit' || true
+          grep -q 'ghp_01' "$HOME/.agentleak-report.txt"
+      - name: Run the daily script now
+        id: daily
+        continue-on-error: true
+        run: |
+          set +e
+          ~/.local/bin/agentleak-daily
+          daily_exit=$?
+          echo "daily_exit=$daily_exit"
+          echo '--- report ---'
+          cat ~/.agentleak-report.txt
+          stat -f '%Lp %N' ~/.agentleak-report.txt
+          test "$daily_exit" -eq 1
+      - name: Run macOS removal verbatim and verify
+        id: removal
+        if: always()
+        continue-on-error: true
+        run: |
+          set +e
+          python3 extract.py '## macOS' sh 1 /tmp/remove.sh
+          echo '--- extracted macOS removal ---'
+          cat /tmp/remove.sh
+          sh /tmp/remove.sh
+          removal_exit=$?
+          echo "removal_exit=$removal_exit"
+          launchctl print "gui/$(id -u)/com.agentleak.daily"
+          echo "launchctl_print_after_exit=$?"
+          if [ -e "$HOME/Library/LaunchAgents/com.agentleak.daily.plist" ]; then echo 'plist_still_exists=yes'; else echo 'plist_still_exists=no'; fi
+          if [ -e ~/.local/bin/agentleak-daily ]; then echo 'script_still_exists=yes'; else echo 'script_still_exists=no'; fi
+          test "$removal_exit" -eq 0 && test ! -e "$HOME/Library/LaunchAgents/com.agentleak.daily.plist" && test ! -e ~/.local/bin/agentleak-daily
+      - name: Fail if any macOS step failed
+        if: always() && (steps.setup.outcome == 'failure' || steps.kickstart.outcome == 'failure' || steps.daily.outcome == 'failure' || steps.removal.outcome == 'failure')
+        run: echo 'setup=${{ steps.setup.outcome }} kickstart=${{ steps.kickstart.outcome }} daily=${{ steps.daily.outcome }} removal=${{ steps.removal.outcome }}'; exit 1
+  windows-task-scheduler:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: System, build, put agentleak on the user PATH and seed a fake secret
+        run: |
+          Write-Host "OS=$([System.Environment]::OSVersion.VersionString)"
+          Write-Host "PowerShell=$($PSVersionTable.PSVersion) edition=$($PSVersionTable.PSEdition)"
+          whoami
+          Write-Host "HOME=$HOME USERNAME=$env:USERNAME"
+          $bin = Join-Path $HOME 'bin'
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          go build -o (Join-Path $bin 'agentleak.exe') .
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if ($userPath -notlike "*$bin*") { [Environment]::SetEnvironmentVariable('Path', "$userPath;$bin", 'User') }
+          $env:Path = "$env:Path;$bin"
+          Write-Host "user PATH now contains bin: $([Environment]::GetEnvironmentVariable('Path','User') -like "*$bin*")"
+          Get-Command agentleak | Select-Object Source
+          $seedDir = Join-Path $HOME '.claude\projects'
+          New-Item -ItemType Directory -Force -Path $seedDir | Out-Null
+          Set-Content -Path (Join-Path $seedDir 'fake.jsonl') -Value 'fake token ghp_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZab'
+          @'
+          import sys
+          heading, lang, idx, out = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+          lines = open('docs/schedule.md').read().splitlines()
+          start = next(i for i, l in enumerate(lines) if l.startswith(heading))
+          blocks, cur = [], None
+          for l in lines[start+1:]:
+              if l.startswith('## '): break
+              if cur is None and l.strip() == '```' + lang: cur = []
+              elif cur is not None and l.strip() == '```': blocks.append(cur); cur = None
+              elif cur is not None: cur.append(l)
+          open(out, 'w').write('\n'.join(blocks[idx]) + '\n')
+          print('extracted', heading, lang, 'block', idx, '->', out, 'of', len(blocks), 'blocks')
+          '@ | Set-Content -Path extract.py -Encoding UTF8
+      - name: Run Windows setup verbatim
+        id: setup
+        continue-on-error: true
+        run: |
+          python extract.py '## Windows' powershell 0 setup.ps1
+          Write-Host '--- extracted Windows setup ---'
+          Get-Content setup.ps1
+          Invoke-Expression (Get-Content -Raw setup.ps1)
+          Write-Host 'setup_done=yes'
+          $task = Get-ScheduledTask -TaskName 'agentleak daily scan'
+          $task | Select-Object TaskName, State | Format-List
+          $task.Triggers | Format-List
+          $task.Actions | Format-List
+          Get-ScheduledTaskInfo -TaskName 'agentleak daily scan' | Select-Object LastRunTime, LastTaskResult, NextRunTime | Format-List
+          icacls (Join-Path $HOME 'agentleak-daily.ps1')
+          if (-not $task) { throw 'scheduled task not found after setup' }
+      - name: Start the scheduled task by hand and run the check block verbatim
+        id: daily
+        continue-on-error: true
+        run: |
+          Start-ScheduledTask -TaskName 'agentleak daily scan'
+          Write-Host 'start_requested=yes'
+          $info = $null
+          for ($i = 0; $i -lt 30; $i++) {
+            $task = Get-ScheduledTask -TaskName 'agentleak daily scan'
+            $info = Get-ScheduledTaskInfo -TaskName 'agentleak daily scan'
+            Write-Host "poll $i state=$($task.State) lastResult=$($info.LastTaskResult) lastRun=$($info.LastRunTime)"
+            if ($task.State -ne 'Running' -and $info.LastTaskResult -ne 267011) { break }
+            Start-Sleep -Seconds 2
+          }
+          python extract.py '## Windows' powershell 1 check.ps1
+          Write-Host '--- extracted Windows check block ---'
+          Get-Content check.ps1
+          Write-Host '--- running check block ---'
+          Invoke-Expression (Get-Content -Raw check.ps1)
+          icacls (Join-Path $HOME '.agentleak-report.txt')
+          Write-Host "last_task_result=$($info.LastTaskResult)"
+          if ($info.LastTaskResult -ne 1) { throw "expected LastTaskResult 1, got $($info.LastTaskResult)" }
+      - name: Run Windows removal verbatim and verify
+        id: removal
+        if: always()
+        continue-on-error: true
+        run: |
+          python extract.py '## Windows' powershell 2 remove.ps1
+          Write-Host '--- extracted Windows removal ---'
+          Get-Content remove.ps1
+          Invoke-Expression (Get-Content -Raw remove.ps1)
+          Write-Host 'removal_done=yes'
+          $task = Get-ScheduledTask -TaskName 'agentleak daily scan' -ErrorAction SilentlyContinue
+          Write-Host "task_still_exists=$([bool]$task)"
+          Write-Host "script_still_exists=$(Test-Path (Join-Path $HOME 'agentleak-daily.ps1'))"
+          if ($task) { throw 'scheduled task still exists after removal' }
+          if (Test-Path (Join-Path $HOME 'agentleak-daily.ps1')) { throw 'script still exists after removal' }
+      - name: Fail if any Windows step failed
+        if: always() && (steps.setup.outcome == 'failure' || steps.daily.outcome == 'failure' || steps.removal.outcome == 'failure')
+        run: Write-Host 'setup=${{ steps.setup.outcome }} daily=${{ steps.daily.outcome }} removal=${{ steps.removal.outcome }}'; exit 1
